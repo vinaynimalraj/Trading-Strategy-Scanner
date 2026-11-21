@@ -6,10 +6,67 @@ Uses the account already logged into the local MT5 desktop terminal.
 from pathlib import Path
 import argparse
 import re
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 import MetaTrader5 as mt5
 
 TIMEFRAMES = {"D1": mt5.TIMEFRAME_D1, "H4": mt5.TIMEFRAME_H4, "H1": mt5.TIMEFRAME_H1}
+
+
+def infer_broker_utc_offset(symbol: str, now=None) -> timedelta:
+    """Return an H1 BAR clock adjustment after checking the live quote.
+
+    Important: Some MT5 broker configurations expose H1 candle opens and
+    ``symbol_info_tick.time`` in different clock domains. Do not force the
+    tick to use the H1 offset. Determine *each* independently from UTC now.
+
+    This only works during an active market with a current forming H1 bar and
+    a fresh quote. Otherwise fail closed: never generate an actionable signal.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None or now.utcoffset() != timedelta(0):
+        raise ValueError("now must be UTC aware")
+
+    forming = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_H1, 0, 1)
+    if forming is None or len(forming) != 1:
+        raise RuntimeError(f"{symbol}: forming H1 candle unavailable for broker clock check")
+
+    raw_h1_open = datetime.fromtimestamp(int(forming[0]["time"]), timezone.utc)
+    utc_hour_open = now.replace(minute=0, second=0, microsecond=0)
+    bar_offset = raw_h1_open - utc_hour_open
+    # Broker time is usually UTC+0/1/2/3; allow +4 for compatibility, but
+    # never infer a fractional offset or accept an old forming H1 bar.
+    allowed_offsets = tuple(timedelta(hours=h) for h in range(5))
+    if bar_offset not in allowed_offsets:
+        raise RuntimeError(
+            f"{symbol}: H1 opening time {raw_h1_open.isoformat()} cannot be "
+            f"reconciled with UTC {now.isoformat()}; no setup alerts"
+        )
+
+    tick = mt5.symbol_info_tick(symbol)
+    if tick is None:
+        raise RuntimeError(f"{symbol}: tick unavailable for broker clock check")
+    raw_tick_time = datetime.fromtimestamp(int(tick.time), timezone.utc)
+
+    # Do NOT subtract bar_offset unconditionally. On certain MT5 feeds the
+    # bars can be UTC while tick.time is on a broker clock (or vice versa).
+    # Accept a quote only if one plausible tick-clock offset makes it fresh.
+    # The current STARTRADER configuration was observed at UTC+2 in winter.
+    # Allow UTC, the measured bar offset, and the common UTC+2/UTC+3 broker
+    # quote clocks. Do not accept arbitrary +1/+4 tick shifts, which could
+    # accidentally turn an hour-old quote into an apparently fresh quote.
+    possible_tick_offsets = {timedelta(0), bar_offset,
+                             timedelta(hours=2), timedelta(hours=3)}
+    tick_ages = [(now - (raw_tick_time - tick_offset)).total_seconds()
+                 for tick_offset in possible_tick_offsets]
+    if not any(-60 <= age <= 180 for age in tick_ages):
+        raise RuntimeError(
+            f"{symbol}: no fresh quote to verify broker clock "
+            f"(tick {raw_tick_time.isoformat()}, UTC {now.isoformat()}); "
+            "no setup alerts"
+        )
+
+    return bar_offset
 
 
 def resolve_symbol(requested: str) -> str:
@@ -25,8 +82,11 @@ def resolve_symbol(requested: str) -> str:
     raise ValueError(f"Exact symbol '{requested}' not found. Check Market Watch. Possible names: {candidates[:12]}")
 
 
-def read_completed_candles(symbol: str, timeframe: str, count: int) -> pd.DataFrame:
+def read_completed_candles(symbol: str, timeframe: str, count: int,
+                           broker_offset=None) -> pd.DataFrame:
     # MT5 position 0 is the currently forming candle. We deliberately exclude it.
+    if broker_offset is None:
+        broker_offset = infer_broker_utc_offset(symbol)
     bars = mt5.copy_rates_from_pos(symbol, TIMEFRAMES[timeframe], 0, count + 1)
     if bars is None:
         raise RuntimeError(f"{symbol} {timeframe}: {mt5.last_error()}")
@@ -36,10 +96,17 @@ def read_completed_candles(symbol: str, timeframe: str, count: int) -> pd.DataFr
     # Use the opening timestamp of the NEXT bar as an observable bar-end marker.
     # On weekends this is later than the physical Friday market close; the exported
     # last completed bars remain causal and are not treated as signals on Saturday.
-    df["timestamp"] = pd.to_datetime(df["time"].shift(-1), unit="s", utc=True)
+    # Normalize server-clock values to UTC before freshness comparisons.
+    df["timestamp"] = (pd.to_datetime(df["time"].shift(-1), unit="s", utc=True)
+                       - broker_offset)
     df = df.iloc[:-1][["timestamp", "open", "high", "low", "close"]].copy()
     if df["timestamp"].isna().any():
         raise RuntimeError("Failed to obtain completed candle end times")
+    # The last returned candle must have ended by the time of this read.
+    # The test is deliberately tolerant of a one-minute MT5 rollover race,
+    # but cannot make a future candle eligible for a setup.
+    if df["timestamp"].iloc[-1] > pd.Timestamp.now(tz="UTC") + pd.Timedelta(seconds=60):
+        raise RuntimeError(f"{symbol} {timeframe}: completed candle appears future-dated")
     return df
 
 

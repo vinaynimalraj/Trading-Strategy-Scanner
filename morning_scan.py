@@ -15,7 +15,8 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import MetaTrader5 as mt5
-from mt5_readonly import read_completed_candles, resolve_symbol
+from mt5_readonly import (read_completed_candles, resolve_symbol,
+                          infer_broker_utc_offset)
 from scanner import analyse_structure, ema_bounce
 from night_scan import DEFAULT_MT5_PATH
 
@@ -43,7 +44,7 @@ def iso_date(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)
 
 
-def read_forming_wick(symbol, timeframe, last_completed):
+def read_forming_wick(symbol, timeframe, last_completed, broker_offset=None):
     """Read the high/low reached so far by MT5's *current* broker candle.
 
     The last completed candle's timestamp is the next candle's opening time.
@@ -55,6 +56,8 @@ def read_forming_wick(symbol, timeframe, last_completed):
         raise RuntimeError(f'{symbol} {timeframe}: current candle unavailable: {mt5.last_error()}')
     current = bars[0]
     current_open = datetime.fromtimestamp(int(current['time']), tz=timezone.utc)
+    if broker_offset is not None:
+        current_open -= broker_offset
     expected_open = last_completed.timestamp.iloc[-1].to_pydatetime()
     if current_open != expected_open:
         raise RuntimeError(f'{symbol} {timeframe}: completed and forming candles are not aligned')
@@ -195,11 +198,16 @@ def main():
                 symbol = resolve_symbol(symbol)
                 if not mt5.symbol_select(symbol, True):
                     raise RuntimeError(f'Unable to select symbol: {mt5.last_error()}')
+                broker_offset = infer_broker_utc_offset(symbol)
                 # Re-fetch ALL pairs, including those marked NO overnight.
-                d1 = read_completed_candles(symbol, 'D1', args.bars)
-                h4 = read_completed_candles(symbol, 'H4', args.bars)
-                h1 = read_completed_candles(symbol, 'H1', args.bars)
-                forming = {name: read_forming_wick(symbol, name, history)
+                d1 = read_completed_candles(symbol, 'D1', args.bars,
+                                            broker_offset=broker_offset)
+                h4 = read_completed_candles(symbol, 'H4', args.bars,
+                                            broker_offset=broker_offset)
+                h1 = read_completed_candles(symbol, 'H1', args.bars,
+                                            broker_offset=broker_offset)
+                forming = {name: read_forming_wick(symbol, name, history,
+                                                   broker_offset=broker_offset)
                            for name, history in (('D1', d1), ('H4', h4), ('H1', h1))}
                 tick = mt5.symbol_info_tick(symbol)
                 if tick is None:

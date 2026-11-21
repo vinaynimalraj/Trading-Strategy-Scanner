@@ -11,18 +11,33 @@ from pathlib import Path
 import csv
 import MetaTrader5 as mt5
 from scanner import analyse_structure
-from mt5_readonly import resolve_symbol, read_completed_candles
+from mt5_readonly import (resolve_symbol, read_completed_candles,
+                          infer_broker_utc_offset)
 
-DEFAULT_MT5_PATH = r''
+DEFAULT_MT5_PATH = r'C:\Users\vinay\AppData\Roaming\STARTRADER Financial MetaTrader 5\terminal64.exe'
+
+# The 28 unique forex crosses between USD, EUR, GBP, JPY, AUD, NZD, CAD,
+# and CHF. Keep the original four first for easy comparison with old reports.
+DEFAULT_SYMBOLS = (
+    'GBPUSD', 'EURUSD', 'USDJPY', 'AUDUSD',
+    'NZDUSD', 'USDCAD', 'USDCHF',
+    'EURGBP', 'EURJPY', 'EURCHF', 'EURAUD', 'EURNZD', 'EURCAD',
+    'GBPJPY', 'GBPCHF', 'GBPAUD', 'GBPNZD', 'GBPCAD',
+    'AUDJPY', 'AUDCHF', 'AUDCAD', 'AUDNZD',
+    'NZDJPY', 'NZDCHF', 'NZDCAD',
+    'CADJPY', 'CADCHF', 'CHFJPY',
+)
 
 
-def read_forming_d1_wick(symbol, completed):
+def read_forming_d1_wick(symbol, completed, broker_offset=None):
     """Return the broker's current D1 high and low, rejecting rollover races."""
     candles = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_D1, 0, 1)
     if candles is None or len(candles) != 1:
         raise RuntimeError(f'{symbol} D1: current candle unavailable: {mt5.last_error()}')
     current = candles[0]
     current_start = datetime.fromtimestamp(int(current['time']), timezone.utc)
+    if broker_offset is not None:
+        current_start -= broker_offset
     expected_start = completed.timestamp.iloc[-1].to_pydatetime()
     if current_start != expected_start:
         raise RuntimeError(f'{symbol} D1: completed and forming candles are not aligned')
@@ -47,13 +62,13 @@ def invalidate_on_protected_wick(state, wick, context='D1 forming'):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--symbols', nargs='+', default=['GBPUSD', 'EURUSD', 'USDJPY', 'AUDUSD'])
+    parser.add_argument('--symbols', nargs='+', default=list(DEFAULT_SYMBOLS))
     parser.add_argument('--mt5-path', default=DEFAULT_MT5_PATH)
     parser.add_argument('--bars', type=int, default=1500)
     args = parser.parse_args()
     if args.bars < 250:
         parser.error('--bars must be at least 250')
-    if not (mt5.initialize(path=args.mt5_path) if args.mt5_path else mt5.initialize()):
+    if not mt5.initialize(path=args.mt5_path):
         raise SystemExit(f'Could not connect to STARTRADER MT5: {mt5.last_error()}')
     rows = []
     try:
@@ -69,9 +84,12 @@ def main():
                 symbol = resolve_symbol(requested)
                 if not mt5.symbol_select(symbol, True):
                     raise RuntimeError(f'Cannot select symbol: {mt5.last_error()}')
-                bars = read_completed_candles(symbol, 'D1', args.bars)
+                broker_offset = infer_broker_utc_offset(symbol)
+                bars = read_completed_candles(symbol, 'D1', args.bars,
+                                              broker_offset=broker_offset)
                 state = analyse_structure(bars)
-                forming = read_forming_d1_wick(symbol, bars)
+                forming = read_forming_d1_wick(symbol, bars,
+                                               broker_offset=broker_offset)
                 invalidate_on_protected_wick(state, forming)
                 # The forming candle records an earlier breach even if price
                 # recovers before this scan. Check the latest bid as well to
