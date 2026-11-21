@@ -1,8 +1,12 @@
 # Trading Strategy Scanner
 
-A read-only Python scanner for GBPUSD, EURUSD, USDJPY and AUDUSD. It shortlists daily trends, checks alignment across D1, H4 and H1, and flags completed H1 candles that meet the EMA rules for manual review.
+A read-only Python FX scanner for MetaTrader 5 covering 28 currency pairs across USD, EUR, GBP, JPY, AUD, NZD, CAD and CHF.
 
-The GitHub Pages site is in `docs/`. It displays the 17 November 2026 scan snapshot and links to the two CSVs. The scanner itself runs locally with MetaTrader 5.
+The night scan checks daily market structure and identifies valid Phase 1 trends. The morning scan rechecks every pair, checks trend alignment across daily, 4-hour and 1-hour charts, and looks for an H1 EMA stack and a 20 EMA bounce for manual review.
+
+The scanner includes broker clock checks, completed-candle checks and checks for live wick breaches of protected swing levels. It runs locally through MetaTrader 5 and produces CSV reports.
+
+The GitHub Pages website is in `docs/` and displays a saved scan snapshot. Its displayed results reflect the reports published with the page.
 
 ## Run on Windows
 
